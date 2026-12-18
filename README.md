@@ -1,152 +1,34 @@
-# Twease API
+# Twease · API
 
-The Expo client starts magic-link authentication with a PKCE challenge. The
-`AUTH_SERVICE` Worker is treated as an OAuth identity provider. Twease links the
-provider identity to a local user, stores encrypted provider credentials in D1,
-and issues its own access JWT and rotating refresh token. Web clients receive
-`HttpOnly` cookies, while native clients receive tokens in response bodies and
-store them with Expo SecureStore.
+Twease runs on Cloudflare Workers with Hono and TypeScript. D1 owns durable state for accounts, sessions, discovery, and conversations. Per-user Durable Objects handle live inbox delivery, and Firebase Cloud Messaging provides Android push notifications.
 
-Use Node.js 22.13 or newer for Wrangler and Expo 57.
+## Authentication and sessions
 
-## D1 setup
+Email codes and magic links go through a separate auth service and bind confirmation to the original PKCE challenge. On web, an expiring record ties confirmation to the browser's cookie and the specific email-code attempt or magic link. Google sign-in uses an authorization-code exchange with PKCE and checks the ID token's nonce. The API tracks hashes of claimed Google codes to prevent a second exchange.
 
-The single D1 database for the app is named `twease`. The development binding
-uses `migrations/`, which includes the deployed baseline and pending changes.
-The production binding uses `deployments/migrations/`, which tracks the deployed
-schema and currently contains only `0001_schema.sql`. Use a fresh local database
-for the consolidated migration history. Local databases created from the old
-incremental history need their migration records reconciled before using the
-new files with their existing data.
+The [session layer](src/session.ts) validates provider token signatures, issuer, audience, expiry, and verified email before linking an identity to a local account. Automatic Google linking by email is limited to addresses Google is authoritative for. Provider tokens are encrypted with AES-GCM before storage.
 
-```sh
-wrangler d1 create twease
+```mermaid
+flowchart TD
+    A["Email auth or Google sign-in"] --> B["Verify the provider identity"]
+    B --> C["Link the local account and create a D1 session"]
+    C --> D["Issue a short-lived access JWT and a refresh token"]
+    D --> E["Authenticate API requests with the access JWT"]
+    D --> F["Rotate the stored refresh-token hash when refreshing"]
 ```
 
-Put the UUID returned by Wrangler in both `env.dev.d1_databases[0].database_id`
-and `env.production.d1_databases[0].database_id` in `wrangler.jsonc`. Both
-environments intentionally refer to the same remote D1 database. Local
-development uses a separate local copy of that database.
+The access JWT is signed with RS256 and lasts 15 minutes. HTTP requests verify it without looking up a session row, which keeps D1 off the path for token verification. A separate refresh token is stored as a SHA-256 hash in D1. Rotation changes the hash only if it still matches the token presented, so only one concurrent refresh can succeed for that token. Refresh extends the rolling 30-day session. Signing out revokes the refresh session. Previously issued access JWTs can still be accepted until they expire.
 
-```sh
-wrangler d1 migrations apply DB --env dev --local
-wrangler d1 migrations apply DB --env production --remote
-```
+Web sessions use secure, HTTP-only, host-scoped cookies in production. Native clients use bearer tokens. Requests that mix session cookies and a bearer credential are rejected. The Worker checks origins for browser writes and cookie-authenticated WebSocket upgrades. Changing the sign-in email requires verification of both addresses within the initiating session, with version checks to prevent stale requests from overwriting newer state.
 
-Configure these secrets locally and in production:
+## Discovery, matches, and messages
 
-- `AUTH_JWT_PUBLIC_KEY`: verifies tokens issued by the auth provider.
-- `TWEASE_JWT_PRIVATE_KEY`: signs Twease access tokens.
-- `TWEASE_JWT_PUBLIC_KEY`: verifies Twease access tokens and is shared with
-  trusted Twease services that accept them.
-- `OAUTH_TOKEN_ENCRYPTION_KEY`: a base64url-encoded 32-byte AES key used to
-  encrypt provider credentials in D1.
+[Discovery](src/discovery.ts) filters and limits results in D1 using stored preferences, existing swipes, and the client's exclusions. Responses include age in years and omit email and exact birth date. Each swipe is unique per viewer and profile. The write checks the daily right-swipe limit and looks up a reciprocal like. When there is one, database triggers create the match and its conversation as part of the swipe write.
 
-The service binding `AUTH_SERVICE` must point to the auth Worker.
+[Chat queries](src/chat.ts) scope reads and writes to match participants. Message history uses an ID cursor, read positions only advance, and a client-generated message ID makes retries safe for the same send.
 
-Run `npm run test:auth` for the HTTP flow test, and
-`wrangler deploy --dry-run --env dev` to check the Worker bundle.
+## Real-time delivery
 
-## Current session behavior
+After a write succeeds, the Worker dispatches a small change event to the affected [user inboxes](src/realtime.ts). Each inbox checks socket token expiry before sending. The client gets the updated records through the regular API, where the same access checks apply. If an event qualifies for Android push, the Worker skips sessions already reached over WebSocket and sends a generic notification to the remaining eligible registrations.
 
-The client sends `X-Client-Type: web` or `X-Client-Type: native` when starting
-and completing login. The API forwards this to the auth service as the magic
-link platform (`web` or `mobile`), allowing the service to select its configured
-platform URL. A web magic-link request creates a 15-minute HttpOnly login CSRF
-cookie. D1 stores the hashed cookie identifier, a digest of the specific link,
-and timing information. Confirmation atomically consumes the record only when
-both the cookie and the link match, then the auth provider independently checks
-PKCE. Native clients use PKCE and skip the login CSRF cookie.
-
-The internal `AUTH_SERVICE.initMagicLink` success response for web must include
-`{ "link_digest": "..." }`. The digest is SHA-256 over the UTF-8 bytes of the
-emailed `hash` parameter, encoded as unpadded base64url. Deploy the auth service
-response change and apply the D1 migration before releasing the updated Twease
-Worker. Web links issued before this rollout need to be requested again.
-
-Email codes are bound to the login screen that requested them. Both clients
-send an S256 challenge on initiation and the verifier and attempt ID on
-confirmation. The auth service enforces the attempt ID, PKCE, and the original
-platform. On web the Twease API also requires a matching HttpOnly cookie.
-An incorrect code can be retried from that screen until the provider attempt
-expires or reaches its attempt limit. Releasing this change requires the OTP
-migrations in both Workers and coordinated rollout of the client and APIs.
-
-Protected API routes accept the 15-minute Twease access JWT from its cookie or
-from `Authorization: Bearer <access-token>`. `POST /api/auth/refresh` accepts
-the rotating refresh token through the matching transport and returns a new
-access and refresh token through cookies for web or a JSON response body for
-native. Login follows the same response contract and does not return user data.
-Refresh sessions have a rolling 30-day lifetime. A request containing both
-cookie and header credentials is rejected. `POST /api/auth/logout` revokes the
-local refresh session.
-
-Selecting “Sign out of all other devices” at login revokes the verified user’s
-older refresh sessions in the same D1 transaction that creates the new session.
-Previously issued access tokens can still be used until their 15-minute expiry.
-Apply the Google attempt preference migration before deploying the Worker
-(`0022_google_attempt_sign_out_others.sql` locally and
-`0006_google_attempt_sign_out_others.sql` in production).
-
-### Google sign-in
-
-Set `GOOGLE_AUTH_CLIENT_ID` and `GOOGLE_AUTH_SECRET` on the API. Android builds
-also need the same client ID in `EXPO_PUBLIC_GOOGLE_AUTH_CLIENT_ID`. Register
-these exact callback URLs on that Google Web application OAuth client:
-
-- `http://localhost:8789/api/auth/gauth-callback` for local web testing with Wrangler on port 8789.
-- `https://twease.app/api/auth/gauth-callback` for deployed web.
-- `https://twease.app/gauth-native-callback` for Android.
-
-Web sign-in starts at `POST /api/auth/google-start` and requires the
-`google_web_attempts` and `google_code_claims` tables from
-`migrations/0002_auth_flows.sql`. Android reports
-a code it cannot accept through `POST /api/auth/google-reject`. The Worker
-stores only a short-lived hash and skips the exchange for previously claimed
-codes. Keep the Expo web app on
-`http://localhost:8081` for local testing.
-
-Before publishing the web build, fill in `sha256_cert_fingerprints` in
-`client/public/.well-known/assetlinks.json` with the certificate fingerprints
-for the Android builds you distribute. The EAS development build fingerprint is
-available under its profile in `eas credentials -p android`. For Play builds,
-use the Play app signing certificate fingerprint. Verify that Cloudflare serves
-`https://twease.app/.well-known/assetlinks.json` directly over HTTPS. Rebuild the
-Android app to include the verified intent filter.
-
-`GET /api/users/me` returns the complete current user.
-`PATCH /api/users/me` updates only the fields supplied in `data` and returns the
-complete current user when `fields` is omitted. An optional `fields` array can
-select a smaller response. Alongside the essential name, bio, gender, and
-birthdate fields, profiles support `location`, `occupation`, `education`,
-`relationshipGoal`, `heightCm`, and up to 10 `interests`:
-
-```json
-{
-  "data": { "name": "Example", "profileCompleted": true },
-  "fields": ["id", "name", "profileCompleted"]
-}
-```
-
-`POST /api/users/discovery` accepts `limit` and `excludeIds`, and returns
-completed profiles the authenticated user has not already swiped, filtered by
-their discovery age, gender, and relationship-goal preferences. It returns
-calculated age instead of exposing exact birthdate or email. Preferences are
-read and replaced through `GET` and `PUT`
-`/api/users/me/discovery-preferences`.
-
-`POST /api/users/discovery/swipes` accepts exactly one swipe decision. Writes
-are idempotent per authenticated user and profile.
-
-Populate the local D1 database with 60 idempotent sample profiles by running:
-
-```sh
-npm run db:seed:local
-```
-
-Only provider ID tokens are verified as JWTs. The unverified issuer is decoded
-and used only to find a matching entry in the server-side provider allowlist.
-The selected public key then verifies the signature, the same issuer, the fixed
-`twease` audience, expiry, subject, email, and `email_verified === true`.
-Provider access tokens may be opaque and are encrypted at rest with the other
-provider tokens.
+[Development migrations](migrations/) include the deployed baseline and pending changes. [Deployment migrations](deployments/migrations/) record the changes that have shipped.
