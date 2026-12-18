@@ -1,0 +1,52 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "twease-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-20",
+  "dev": { "port": 8789 },
+  "assets": {
+    "binding": "ASSETS",
+    "directory": "./public"
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UserInbox"] }],
+  "env": {
+    "dev": {
+      "durable_objects": {
+        "bindings": [{ "name": "USER_INBOX", "class_name": "UserInbox" }]
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "twease",
+          "database_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ],
+      "vars": {
+        "ALLOW_CORS": true,
+        "ALLOW_INSECURE_AUTH_COOKIES": true,
+        "DAILY_SWIPE_LIMIT": 10,
+        "ALLOWED_ORIGINS": ["http://localhost:8081", "http://127.0.0.1:8081"]
+      },
+      "services": [{ "binding": "AUTH_SERVICE", "service": "your-auth-worker" }]
+    },
+    "production": {
+      "routes": [{ "pattern": "example.com", "custom_domain": true }],
+      "durable_objects": {
+        "bindings": [{ "name": "USER_INBOX", "class_name": "UserInbox" }]
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "twease",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "deployments/migrations"
+        }
+      ],
+      "vars": {
+        "ALLOW_CORS": false,
+        "DAILY_SWIPE_LIMIT": 100
+      },
+      "services": [{ "binding": "AUTH_SERVICE", "service": "your-auth-worker" }]
+    }
+  }
+}

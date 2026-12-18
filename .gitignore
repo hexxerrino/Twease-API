@@ -16,10 +16,13 @@ dist/
 node_modules/
 .wrangler
 
-# env
+# local config and credentials
+/wrangler.jsonc
 .env
-.env.production
-.dev.vars
+.env.*
+!.env.example
+.dev.vars*
+!.dev.vars.example
 *-firebase-adminsdk-*.json
 
 # logs
@@ -33,7 +36,3 @@ lerna-debug.log*
 
 # misc
 .DS_Store
-
-.dev.vars*
-!.dev.vars.example
-!.env.example
