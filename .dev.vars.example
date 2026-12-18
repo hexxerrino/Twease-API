@@ -1,0 +1,7 @@
+AUTH_JWT_PUBLIC_KEY="provider public key in PEM format"
+TWEASE_JWT_PRIVATE_KEY="Twease private key in PKCS8 PEM format"
+TWEASE_JWT_PUBLIC_KEY="Twease public key in SPKI PEM format"
+OAUTH_TOKEN_ENCRYPTION_KEY="base64url-encoded 32-byte key"
+# GOOGLE_AUTH_CLIENT_ID="Google Web OAuth client ID"
+# GOOGLE_AUTH_SECRET="Google Web OAuth client secret"
+# FCM_SERVICE_ACCOUNT_JSON='{"project_id":"...","client_email":"...","private_key":"..."}'
