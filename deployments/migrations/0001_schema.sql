@@ -53,7 +53,8 @@ CREATE UNIQUE INDEX sessions_fcm_token_unique ON sessions(fcm_token) WHERE fcm_t
 CREATE TABLE magic_link_flows (
   id_hash TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  link_digest TEXT
 );
 
 CREATE INDEX magic_link_flows_expires_at_idx ON magic_link_flows(expires_at);

@@ -101,9 +101,9 @@ export const GoogleWebCallbackQuery = z.object({
 });
 
 export const OAuthTokensResponse = z.object({
-  access_token: z.string().min(1),
+  access_token: z.string().min(1).optional(),
   id_token: z.string().min(1),
-  refresh_token: z.string().min(1),
+  refresh_token: z.string().min(1).optional(),
 });
 
 export const DiscoveryBody = z.strictObject({

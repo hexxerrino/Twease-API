@@ -7,6 +7,73 @@ import { build } from "esbuild";
 import { exportPKCS8, exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 
+test("concurrent Android push requests each refresh an empty Firebase token cache", async () => {
+  const { privateKey } = await generateKeyPair("RS256", { extractable: true });
+  const bothExchangesStarted = Promise.withResolvers();
+  let tokenRequests = 0;
+  const authorizationHeaders = [];
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import { sendAndroidPush } from "./src/firebase.ts";
+
+        export default {
+          async fetch(request, env) {
+            const token = new URL(request.url).pathname.slice(1);
+            return new Response(await sendAndroidPush(env.FCM_SERVICE_ACCOUNT_JSON, token, {
+              title: "Twease", body: "You have a new message.",
+            }));
+          },
+        };
+      `,
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    format: "esm",
+    write: false,
+  });
+  const worker = new Miniflare(convertV4MiniflareOptions({
+    modules: true,
+    script: bundle.outputFiles[0].text,
+    compatibilityDate: "2026-08-20",
+    bindings: {
+      FCM_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        project_id: "test-project",
+        client_email: "test@test-project.iam.gserviceaccount.com",
+        private_key: await exportPKCS8(privateKey),
+      }),
+    },
+    async outboundService(request) {
+      if (request.url === "https://oauth2.googleapis.com/token") {
+        const requestNumber = ++tokenRequests;
+        if (requestNumber === 2) bothExchangesStarted.resolve();
+        await bothExchangesStarted.promise;
+        return Response.json({ access_token: `access-${requestNumber}`, expires_in: 3600 });
+      }
+
+      assert.equal(request.url, "https://fcm.googleapis.com/v1/projects/test-project/messages:send");
+      authorizationHeaders.push(request.headers.get("Authorization"));
+      return Response.json({ name: "test-message" });
+    },
+  }));
+
+  try {
+    const responses = await Promise.all([
+      worker.dispatchFetch("https://twease.example/device-one"),
+      worker.dispatchFetch("https://twease.example/device-two"),
+    ]);
+    assert.deepEqual(await Promise.all(responses.map((response) => response.text())), ["sent", "sent"]);
+    assert.deepEqual(authorizationHeaders.sort(), ["Bearer access-1", "Bearer access-2"]);
+
+    const cachedResponse = await worker.dispatchFetch("https://twease.example/device-three");
+    assert.equal(await cachedResponse.text(), "sent");
+    assert.equal(tokenRequests, 2);
+  } finally {
+    bothExchangesStarted.resolve();
+    await worker.dispose();
+  }
+});
+
 test("inbox and chat routes persist participant state and send protected WebSocket events", async () => {
   const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
   const pushEvents = new EventEmitter();

@@ -404,7 +404,7 @@ async function createEnv() {
   return { env, DB, tokens };
 }
 
-test('OAuth login creates a local user, encrypted connection, and Twease session', async () => {
+test('Magic-link login without a provider refresh token creates a user, encrypted connection, and Twease session', async () => {
   const { env, DB, tokens } = await createEnv();
   const providerTokens = await tokens();
   const verifier = 'v'.repeat(43);
@@ -420,7 +420,8 @@ test('OAuth login creates a local user, encrypted connection, and Twease session
     assert.deepEqual({ hash, appName, verifier: receivedVerifier }, { hash: 'link-hash', appName: 'twease', verifier });
 
     return Response.json({
-      ...providerTokens,
+      access_token: providerTokens.access_token,
+      id_token: providerTokens.id_token,
       token_type: 'Bearer',
       expires_in: 900,
     });
@@ -507,7 +508,7 @@ test('OAuth login creates a local user, encrypted connection, and Twease session
   assert.notEqual(body.user.id, 'provider-user-1');
   const connection = [...DB.connections.values()][0];
   assert.equal(connection.user_id, body.user.id);
-  assert.equal(connection.encrypted_tokens.includes(providerTokens.refresh_token), false);
+  assert.equal(connection.encrypted_tokens.includes(providerTokens.access_token), false);
 
   const invalidAccess = await app.request('https://twease.example/api/users/me', {
     headers: {

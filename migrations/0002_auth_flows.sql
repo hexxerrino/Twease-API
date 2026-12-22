@@ -17,8 +17,6 @@ CREATE TABLE google_code_claims (
 
 CREATE INDEX google_code_claims_expires_at ON google_code_claims (expires_at);
 
-ALTER TABLE magic_link_flows ADD COLUMN link_digest TEXT;
-
 CREATE TABLE otp_login_flows (
   id_hash TEXT PRIMARY KEY NOT NULL,
   attempt_id TEXT NOT NULL,

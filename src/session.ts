@@ -69,7 +69,7 @@ export type AppEnv = {
 
 export type AppUser = { id: string; email: string | null };
 export type OAuthTokens = {
-  access_token: string;
+  access_token?: string;
   id_token: string;
   refresh_token?: string;
 };
