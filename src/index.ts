@@ -235,7 +235,8 @@ app.get(
     const conversation = await manager.get(id);
     if (!conversation) return c.json({ error: "Conversation not found" }, 404);
 
-    return c.json(await conversation.getMessages(before));
+    const page = await conversation.getMessages(before);
+    return page ? c.json(page) : c.json({ error: "Conversation not found" }, 404);
   },
 );
 
@@ -252,7 +253,7 @@ app.post(
 
     const result = await conversation.sendMessage(input);
     if (!result) return c.json({ error: "Conversation not found" }, 404);
-    if (result.message.text !== input.text) {
+    if (!result.matchesInput) {
       return c.json({ error: "Message ID already used" }, 409);
     }
 
@@ -268,12 +269,11 @@ app.post(
   validate("json", ReadConversationBody),
   async (c) => {
     const { id } = c.req.valid("param");
-    const { through } = c.req.valid("json");
     const manager = createConversationManager(c.env.DB, c.get("userId"));
     const conversation = await manager.get(id);
     if (!conversation) return c.json({ error: "Message not found" }, 404);
 
-    const result = await conversation.markRead(through);
+    const result = await conversation.markRead(c.req.valid("json").throughSequence);
     if (!result) return c.json({ error: "Message not found" }, 404);
     if (result.changed) notifyConversationChanged(c, id, conversation.peerId);
 

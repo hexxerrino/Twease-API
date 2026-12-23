@@ -3,28 +3,39 @@ import { getCurrentUnixTime } from "../helpers";
 type Message = {
   id: number;
   senderId: string;
+  senderSequence: number;
   clientId: string;
   text: string;
   createdAt: number;
 };
 
-type ConversationRow = {
+type Participants = {
   id: string;
-  createdAt: number;
   user_a_id: string;
   user_b_id: string;
-  user_a_read_through: number;
-  user_b_read_through: number;
 };
 
-type Peer = { id: string; name: string | null };
-type LatestMessage = Pick<Message, "id" | "text" | "createdAt"> & { conversationId: string };
-type UnreadCount = { conversationId: string; count: number };
+type ConversationRow = Participants & {
+  createdAt: number;
+  user_a_read_sequence: number;
+  user_b_read_sequence: number;
+  user_a_sent_sequence: number;
+  user_b_sent_sequence: number;
+};
 
-const conversationRows = `SELECT c.id, c.created_at AS createdAt, m.user_a_id, m.user_b_id,
-  c.user_a_read_through, c.user_b_read_through
-  FROM conversations c JOIN matches m ON m.id = c.id`;
-const messageFields = "id, sender_id AS senderId, client_id AS clientId, text, created_at AS createdAt";
+type NamedConversation = ConversationRow & { peerName: string | null };
+type ConversationSummary = NamedConversation & {
+  lastMessage: string | null;
+  lastMessageId: number | null;
+  lastMessageAt: number | null;
+};
+const conversationFields = `m.id, m.created_at AS createdAt, m.user_a_id, m.user_b_id,
+  m.user_a_read_sequence, m.user_b_read_sequence, m.user_a_sent_sequence, m.user_b_sent_sequence`;
+const participant = "(m.user_a_id = ?1 OR m.user_b_id = ?1)";
+const DELETED_MESSAGE = "Message deleted";
+const messageFields = `id, sender_id AS senderId, sender_sequence AS senderSequence,
+  client_id AS clientId, CASE WHEN deleted_at IS NULL THEN text ELSE '${DELETED_MESSAGE}' END AS text,
+  created_at AS createdAt`;
 const PAGE_SIZE = 30;
 const DEFAULT_PEER_NAME = "Twease member";
 
@@ -34,8 +45,9 @@ function conversationForUser(row: ConversationRow, userId: string) {
     id: row.id,
     createdAt: row.createdAt,
     peerId: isUserA ? row.user_b_id : row.user_a_id,
-    readThrough: isUserA ? row.user_a_read_through : row.user_b_read_through,
-    peerReadThrough: isUserA ? row.user_b_read_through : row.user_a_read_through,
+    readThroughSequence: isUserA ? row.user_a_read_sequence : row.user_b_read_sequence,
+    peerReadThroughSequence: isUserA ? row.user_b_read_sequence : row.user_a_read_sequence,
+    peerSentSequence: isUserA ? row.user_b_sent_sequence : row.user_a_sent_sequence,
   };
 }
 
@@ -43,110 +55,102 @@ export function createConversationManager(db: D1Database, userId: string) {
   return {
     async get(id: string) {
       const row = await db.prepare(
-        `${conversationRows} WHERE c.id = ?1 AND (m.user_a_id = ?2 OR m.user_b_id = ?2)`,
-      ).bind(id, userId).first<ConversationRow>();
+        `SELECT m.id, m.user_a_id, m.user_b_id FROM matches m WHERE ${participant} AND m.id = ?2`,
+      ).bind(userId, id).first<Participants>();
 
       return row ? openConversation(db, userId, row) : null;
     },
 
     async list() {
       const { results } = await db.prepare(
-        `${conversationRows} WHERE m.user_a_id = ?1 OR m.user_b_id = ?1`,
-      ).bind(userId).all<ConversationRow>();
-      const conversations = results.map((row) => conversationForUser(row, userId));
-      if (conversations.length === 0) return [];
+        `SELECT ${conversationFields}, peer.name AS peerName,
+            CASE WHEN latest.deleted_at IS NULL THEN latest.text ELSE '${DELETED_MESSAGE}' END AS lastMessage,
+            latest.id AS lastMessageId, latest.created_at AS lastMessageAt
+          FROM matches m
+          JOIN users peer ON peer.id = CASE WHEN m.user_a_id = ?1 THEN m.user_b_id ELSE m.user_a_id END
+          LEFT JOIN messages latest ON latest.id = (
+            SELECT id FROM messages WHERE match_id = m.id ORDER BY id DESC LIMIT 1
+          )
+          WHERE ${participant}
+          ORDER BY COALESCE(latest.created_at, m.created_at) DESC, latest.id DESC, m.id DESC`,
+      ).bind(userId).all<ConversationSummary>();
 
-      const [peers, latest, unread] = await db.batch<Peer | LatestMessage | UnreadCount>([
-        db.prepare("SELECT id, name FROM users WHERE id IN (SELECT value FROM json_each(?))")
-          .bind(JSON.stringify(conversations.map(({ peerId }) => peerId))),
-        db.prepare(
-          `SELECT msg.conversation_id AS conversationId, msg.id, msg.text, msg.created_at AS createdAt
-           FROM json_each(?) AS threads JOIN messages msg ON msg.id = (
-             SELECT id FROM messages WHERE conversation_id = threads.value ORDER BY id DESC LIMIT 1
-           )`,
-        ).bind(JSON.stringify(conversations.map(({ id }) => id))),
-        db.prepare(
-          `SELECT scope.value ->> 'id' AS conversationId,
-            (SELECT count(*) FROM messages WHERE conversation_id = (scope.value ->> 'id')
-              AND sender_id = (scope.value ->> 'peerId') AND id > (scope.value ->> 'readThrough')) AS count
-           FROM json_each(?) AS scope`,
-        ).bind(JSON.stringify(conversations.map(({ id, peerId, readThrough }) => ({ id, peerId, readThrough })))),
-      ]);
-
-      const names = new Map((peers.results as Peer[]).map(({ id, name }) => [id, name]));
-      const latestByConversation = new Map(
-        (latest.results as LatestMessage[]).map((message) => [message.conversationId, message]),
-      );
-      const unreadByConversation = new Map(
-        (unread.results as UnreadCount[]).map(({ conversationId, count }) => [conversationId, count]),
-      );
-
-      return conversations.map((conversation) => {
-        const message = latestByConversation.get(conversation.id);
+      return results.map((row) => {
+        const conversation = conversationForUser(row, userId);
         return {
           ...conversation,
-          peerName: names.get(conversation.peerId) ?? DEFAULT_PEER_NAME,
-          lastMessage: message?.text ?? null,
-          lastMessageId: message?.id ?? null,
-          lastMessageAt: message?.createdAt ?? null,
-          unreadCount: unreadByConversation.get(conversation.id) ?? 0,
+          peerName: row.peerName ?? DEFAULT_PEER_NAME,
+          lastMessage: row.lastMessage,
+          lastMessageId: row.lastMessageId,
+          lastMessageAt: row.lastMessageAt,
+          unreadCount: conversation.peerSentSequence - conversation.readThroughSequence,
         };
-      }).sort((a, b) =>
-        (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt)
-        || (b.lastMessageId ?? 0) - (a.lastMessageId ?? 0)
-        || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)
-      );
+      });
     },
   };
 }
 
-function openConversation(db: D1Database, userId: string, row: ConversationRow) {
-  const conversation = conversationForUser(row, userId);
-  const { id, peerId } = conversation;
-  const readColumn = row.user_a_id === userId ? "user_a_read_through" : "user_b_read_through";
+function openConversation(db: D1Database, userId: string, { id, user_a_id, user_b_id }: Participants) {
+  const isUserA = user_a_id === userId;
+  const peerId = isUserA ? user_b_id : user_a_id;
+  const ownSide = isUserA ? "user_a" : "user_b";
+  const readSequenceColumn = `${ownSide}_read_sequence`;
 
   return {
     peerId,
 
     async getMessages(before?: number) {
-      const [peers, messages] = await db.batch<Peer | Message>([
-        db.prepare("SELECT id, name FROM users WHERE id = ?").bind(peerId),
+      const [conversations, messages] = await db.batch<NamedConversation | Message>([
         db.prepare(
-          `SELECT ${messageFields} FROM messages WHERE conversation_id = ? AND id < ?
+          `SELECT ${conversationFields}, peer.name AS peerName
+          FROM matches m JOIN users peer ON peer.id = ?3 WHERE ${participant} AND m.id = ?2`,
+        ).bind(userId, id, peerId),
+        db.prepare(
+          `SELECT ${messageFields} FROM messages WHERE match_id = ? AND id < ?
            ORDER BY id DESC LIMIT ?`,
         ).bind(id, before ?? Number.MAX_SAFE_INTEGER, PAGE_SIZE + 1),
       ]);
+      const current = conversations.results[0] as NamedConversation | undefined;
+      if (!current) return null;
+
       const page = messages.results.slice(0, PAGE_SIZE) as Message[];
       return {
-        conversation: { ...conversation, peerName: (peers.results[0] as Peer | undefined)?.name ?? DEFAULT_PEER_NAME },
+        conversation: {
+          ...conversationForUser(current, userId),
+          peerName: current.peerName ?? DEFAULT_PEER_NAME,
+        },
         messages: page,
         nextCursor: messages.results.length > PAGE_SIZE ? (page.at(-1)?.id ?? null) : null,
       };
     },
 
     async sendMessage({ clientId, text }: { clientId: string; text: string }) {
-      const [insert, selected] = await db.batch<Message>([
+      const [insert, selected] = await db.batch<Message & { originalText: string }>([
         db.prepare(
-          `INSERT INTO messages (conversation_id, sender_id, client_id, text, created_at)
-           SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?1)
-           ON CONFLICT(conversation_id, sender_id, client_id) DO NOTHING`,
-        ).bind(id, userId, clientId, text, getCurrentUnixTime()),
+          `INSERT INTO messages (match_id, sender_id, client_id, text, created_at, sender_sequence)
+           SELECT id, ?1, ?2, ?3, ?4, ${ownSide}_sent_sequence + 1 FROM matches WHERE id = ?5 AND ${ownSide}_id = ?1
+           ON CONFLICT(match_id, sender_id, client_id) DO NOTHING`,
+        ).bind(userId, clientId, text, getCurrentUnixTime(), id),
         db.prepare(
-          `SELECT ${messageFields} FROM messages WHERE conversation_id = ? AND sender_id = ? AND client_id = ?`,
+          `SELECT ${messageFields}, text AS originalText
+           FROM messages WHERE match_id = ? AND sender_id = ? AND client_id = ?`,
         ).bind(id, userId, clientId),
       ]);
-      const message = selected.results[0];
-      return message ? { message, created: insert.meta.changes > 0 } : null;
+      const stored = selected.results[0];
+      if (!stored) return null;
+
+      const { originalText, ...message } = stored;
+      return { message, matchesInput: originalText === text, created: insert.meta.changes > 0 };
     },
 
-    async markRead(through: number) {
-      const peerMessage = "SELECT id FROM messages WHERE conversation_id = ?1 AND sender_id = ?2 AND id = ?3";
+    async markRead(throughSequence: number) {
+      const peerMessage = "match_id = ?1 AND sender_id = ?2 AND sender_sequence = ?3";
       const [updated, selected] = await db.batch<{ id: number }>([
         db.prepare(
-          `UPDATE conversations SET ${readColumn} = ?3 WHERE id = ?1 AND ${readColumn} < ?3
-           AND EXISTS (${peerMessage})`,
-        ).bind(id, peerId, through),
-        db.prepare(peerMessage).bind(id, peerId, through),
+          `UPDATE matches SET ${readSequenceColumn} = ?3
+           WHERE id = ?1 AND ${readSequenceColumn} < ?3 AND EXISTS (SELECT 1 FROM messages WHERE ${peerMessage})`,
+        ).bind(id, peerId, throughSequence),
+        db.prepare(`SELECT id FROM messages WHERE ${peerMessage}`).bind(id, peerId, throughSequence),
       ]);
       return selected.results.length > 0 ? { changed: updated.meta.changes > 0 } : null;
     },
