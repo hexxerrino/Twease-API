@@ -53,7 +53,7 @@ import { validate } from "./validation";
 import { getCurrentUnixTime } from "./helpers";
 import { fetchLikes, fetchMatches, markLikesSeen, markMatchSeen } from "./inbox";
 import { notifyUser } from "./realtime";
-import { fetchConversations, fetchMessages, markConversationRead, saveMessage } from "./chat";
+import { createConversationManager } from "./data-layer/conversations";
 import { isAllowedOrigin, protectWriteOrigin } from "./request-origin";
 import { registerPushToken } from "./push-registrations";
 import {
@@ -218,7 +218,8 @@ function notifyConversationChanged(c: Context<AppEnv>, conversationId: string, p
 }
 
 app.get("/api/conversations", async (c) => {
-  const conversations = await fetchConversations(c.env.DB, c.get("userId"));
+  const manager = createConversationManager(c.env.DB, c.get("userId"));
+  const conversations = await manager.list();
 
   return c.json({ conversations });
 });
@@ -230,8 +231,11 @@ app.get(
   async (c) => {
     const { id } = c.req.valid("param");
     const { before } = c.req.valid("query");
-    const page = await fetchMessages(c.env.DB, c.get("userId"), id, before);
+    const manager = createConversationManager(c.env.DB, c.get("userId"));
+    const conversation = await manager.get(id);
+    if (!conversation) return c.json({ error: "Conversation not found" }, 404);
 
+    const page = await conversation.getMessages(before);
     return page ? c.json(page) : c.json({ error: "Conversation not found" }, 404);
   },
 );
@@ -243,13 +247,17 @@ app.post(
   async (c) => {
     const { id } = c.req.valid("param");
     const input = c.req.valid("json");
-    const result = await saveMessage(c.env.DB, c.get("userId"), id, input);
+    const manager = createConversationManager(c.env.DB, c.get("userId"));
+    const conversation = await manager.get(id);
+    if (!conversation) return c.json({ error: "Conversation not found" }, 404);
+
+    const result = await conversation.sendMessage(input);
     if (!result) return c.json({ error: "Conversation not found" }, 404);
-    if (result.message.text !== input.text) {
+    if (!result.matchesInput) {
       return c.json({ error: "Message ID already used" }, 409);
     }
 
-    if (result.created) notifyConversationChanged(c, id, result.peerId, true);
+    if (result.created) notifyConversationChanged(c, id, conversation.peerId, true);
 
     return c.json({ message: result.message }, result.created ? 201 : 200);
   },
@@ -261,10 +269,13 @@ app.post(
   validate("json", ReadConversationBody),
   async (c) => {
     const { id } = c.req.valid("param");
-    const { through } = c.req.valid("json");
-    const result = await markConversationRead(c.env.DB, c.get("userId"), id, through);
+    const manager = createConversationManager(c.env.DB, c.get("userId"));
+    const conversation = await manager.get(id);
+    if (!conversation) return c.json({ error: "Message not found" }, 404);
+
+    const result = await conversation.markRead(c.req.valid("json").throughSequence);
     if (!result) return c.json({ error: "Message not found" }, 404);
-    if (result.changed) notifyConversationChanged(c, id, result.peerId);
+    if (result.changed) notifyConversationChanged(c, id, conversation.peerId);
 
     return c.body(null, 204);
   },

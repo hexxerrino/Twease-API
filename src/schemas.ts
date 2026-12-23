@@ -154,7 +154,7 @@ export const SendMessageBody = z.strictObject({
 });
 
 export const ReadConversationBody = z.strictObject({
-  through: z.number().int().positive(),
+  throughSequence: z.number().int().positive(),
 });
 
 export const PushRegistrationBody = z.strictObject({

@@ -131,6 +131,12 @@ test("inbox and chat routes persist participant state and send protected WebSock
     await db.prepare(`INSERT INTO users (id, name, created_at, updated_at)
       VALUES ('alice', 'Alice', 0, 0), ('bob', 'Bob', 0, 0), ('casey', 'Casey', 0, 0)`).run();
 
+    const sequences = await readFile(new URL("../migrations/0003_chat_sender_sequences.sql", import.meta.url), "utf8");
+    const statements = sequences.trim().split(/(?<=;)\n\n(?=\S)/);
+    await db.batch(statements.flatMap((statement) =>
+      statement.startsWith("ALTER TABLE") ? statement.split(/(?<=;)\n/) : [statement]
+    ).map((statement) => db.prepare(statement)));
+
     const [alice, bob, casey] = await Promise.all([token("alice"), token("bob"), token("casey")]);
     async function request(path, accessToken, { body, method, headers } = {}) {
       return worker.dispatchFetch(`https://twease.example${path}`, {
@@ -241,10 +247,14 @@ test("inbox and chat routes persist participant state and send protected WebSock
     const expected = { type: "messages_changed", conversationId: match.id };
     const messageEvents = Promise.all([nextEvent(aliceSocket), nextEvent(bobSocket)]);
     const messagePush = once(pushEvents, "push", { signal: AbortSignal.timeout(5000) });
-    const sent = await request(messages, alice, { body });
-    assert.equal(sent.status, 201);
+    const concurrentSends = await Promise.all([request(messages, alice, { body }), request(messages, alice, { body })]);
+    concurrentSends.sort((a, b) => b.status - a.status);
+    const [sent, concurrentReplay] = concurrentSends;
+    assert.deepEqual(concurrentSends.map(({ status }) => status), [201, 200]);
     const { message } = await sent.json();
+    assert.deepEqual(await concurrentReplay.json(), { message });
     assert.equal(message.senderId, "alice");
+    assert.equal(message.senderSequence, 1);
     assert.equal(message.text, body.text);
     assert.deepEqual(await messageEvents, [expected, expected]);
     assert.deepEqual((await messagePush)[0], {
@@ -262,24 +272,86 @@ test("inbox and chat routes persist participant state and send protected WebSock
     assert.equal((await conversationList(bob))[0].unreadCount, 1);
     assert.equal((await conversationList(alice))[0].unreadCount, 0);
 
-    const read = { body: { through: message.id } };
+    const read = { body: { throughSequence: message.senderSequence } };
     assert.equal((await request(`${thread}/read`, casey, read)).status, 404);
     assert.equal((await request(`${thread}/read`, alice, read)).status, 404);
+    assert.equal((await request(`${thread}/read`, bob, { body: { through: message.id } })).status, 400);
+
+    const otherThreadId = "b".repeat(32);
+    await db.prepare(
+      "INSERT INTO matches (id, user_a_id, user_b_id, created_at) VALUES (?, 'bob', 'casey', 0)",
+    ).bind(otherThreadId).run();
+    const otherClientId = crypto.randomUUID();
+    const otherMessage = await db.prepare(
+      `INSERT INTO messages (match_id, sender_id, client_id, text, created_at, sender_sequence)
+       VALUES (?, 'bob', ?, 'For Casey', ?, 1) RETURNING id, sender_sequence`,
+    ).bind(otherThreadId, otherClientId, message.createdAt).first();
+    const crossThreadRead = { body: { throughSequence: otherMessage.sender_sequence } };
+    assert.equal((await request(`${thread}/read`, alice, crossThreadRead)).status, 404);
+    assert.equal((await conversationList(alice))[0].readThroughSequence, 0);
+    const bobConversations = await conversationList(bob);
+    assert.deepEqual(bobConversations.map(({ id }) => id), [otherThreadId, match.id]);
+    assert.equal(bobConversations[0].lastMessage, "For Casey");
+
     const readEvents = Promise.all([nextEvent(aliceSocket), nextEvent(bobSocket)]);
     assert.equal((await request(`${thread}/read`, bob, read)).status, 204);
     assert.deepEqual(await readEvents, [expected, expected]);
-    assert.equal((await conversationList(bob))[0].unreadCount, 0);
-    assert.equal((await conversationList(alice))[0].peerReadThrough, message.id);
+    assert.equal((await conversationList(bob)).find(({ id }) => id === match.id).unreadCount, 0);
+    assert.equal((await conversationList(alice))[0].peerReadThroughSequence, message.senderSequence);
 
-    await db.batch(Array.from({ length: 30 }, () => db.prepare(
-      "INSERT INTO messages (conversation_id, sender_id, client_id, text, created_at) VALUES (?, ?, ?, ?, ?)",
-    ).bind(match.id, "bob", crypto.randomUUID(), "A reply", message.createdAt)));
+    await db.batch(Array.from({ length: 30 }, (_, index) => db.prepare(
+      "INSERT INTO messages (match_id, sender_id, client_id, text, created_at, sender_sequence) VALUES (?, ?, ?, ?, ?, ?)",
+    ).bind(match.id, "bob", crypto.randomUUID(), "A reply", message.createdAt, index + 1)));
     const firstPage = await (await request(messages, alice)).json();
     assert.equal(firstPage.messages.length, 30);
+    assert.equal(firstPage.messages[0].senderSequence, 30);
     assert.equal(firstPage.nextCursor, firstPage.messages.at(-1).id);
     const nextPage = await (await request(`${messages}?before=${firstPage.nextCursor}`, alice)).json();
     assert.deepEqual(nextPage.messages, [message]);
     assert.equal(nextPage.nextCursor, null);
+
+    const latestReply = firstPage.messages[0].senderSequence;
+    const aliceRead = (throughSequence) => request(`${thread}/read`, alice, { body: { throughSequence } });
+    assert.equal((await aliceRead(latestReply)).status, 204);
+    assert.equal((await aliceRead(firstPage.messages[1].senderSequence)).status, 204);
+    const [aliceConversation] = await conversationList(alice);
+    assert.equal(aliceConversation.readThroughSequence, latestReply);
+    assert.equal(aliceConversation.peerReadThroughSequence, message.senderSequence);
+    assert.equal(aliceConversation.unreadCount, 0);
+
+    await db.prepare("UPDATE messages SET deleted_at = unixepoch() WHERE id = ?").bind(otherMessage.id).run();
+    const otherThread = `/api/conversations/${otherThreadId}`;
+    const deletedPage = await (await request(`${otherThread}/messages`, casey)).json();
+    assert.equal(deletedPage.messages.length, 1);
+    assert.equal(deletedPage.messages[0].id, otherMessage.id);
+    assert.equal(deletedPage.messages[0].senderSequence, 1);
+    assert.equal(deletedPage.messages[0].text, "Message deleted");
+    const [deletedSummary] = await conversationList(casey);
+    assert.equal(deletedSummary.lastMessage, "Message deleted");
+    assert.equal(deletedSummary.unreadCount, 1);
+    const deletedReplay = await request(`${otherThread}/messages`, bob, {
+      body: { clientId: otherClientId, text: "For Casey" },
+    });
+    assert.equal(deletedReplay.status, 200);
+    assert.deepEqual(await deletedReplay.json(), { message: deletedPage.messages[0] });
+    const acknowledge = (throughSequence) => request(`${otherThread}/read`, casey, { body: { throughSequence } });
+    assert.equal((await acknowledge(2)).status, 404);
+    assert.equal((await acknowledge(1)).status, 204);
+    assert.equal((await conversationList(casey))[0].unreadCount, 0);
+    await db.prepare(
+      "INSERT INTO messages (match_id, sender_id, client_id, text, created_at, sender_sequence) VALUES (?, 'bob', ?, 'Next', ?, 2)",
+    ).bind(otherThreadId, crypto.randomUUID(), message.createdAt).run();
+    const afterDeletion = await (await request(`${otherThread}/messages`, casey)).json();
+    assert.equal(afterDeletion.messages[0].senderSequence, 2);
+    assert.equal((await conversationList(casey))[0].unreadCount, 1);
+    assert.equal((await acknowledge(2)).status, 204);
+    assert.equal((await conversationList(casey))[0].readThroughSequence, 2);
+
+    await db.prepare("DELETE FROM matches WHERE id = ?").bind(otherThreadId).run();
+    assert.equal(await db.prepare("SELECT count(*) AS total FROM messages WHERE match_id = ?")
+      .bind(otherThreadId).first("total"), 0);
+    assert.equal((await request(`${otherThread}/messages`, casey)).status, 404);
+    assert.deepEqual(await conversationList(casey), []);
     assert.deepEqual(pushes.map(({ token }) => token), ["offline-token", "offline-token", "offline-token"]);
     assert.equal((await register(caseySession, "offline-token")).status, 204);
     const registered = await db.prepare("SELECT id FROM sessions WHERE fcm_token = ?").bind("offline-token").first();

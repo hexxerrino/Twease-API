@@ -23,12 +23,14 @@ Web sessions use secure, HTTP-only, host-scoped cookies in production. Native cl
 
 ## Discovery, matches, and messages
 
-[Discovery](src/discovery.ts) filters and limits results in D1 using stored preferences, existing swipes, and the client's exclusions. Responses include age in years and omit email and exact birth date. Each swipe is unique per viewer and profile. The write checks the daily right-swipe limit and looks up a reciprocal like. When there is one, database triggers create the match and its conversation as part of the swipe write.
+[Discovery](src/discovery.ts) filters and limits results in D1 using stored preferences, existing swipes, and the client's exclusions. Responses include age in years and omit email and exact birth date. Each swipe is unique per viewer and profile. The write checks the daily right-swipe limit and looks up a reciprocal like. When there is one, a database trigger creates the match as part of the swipe write. The match holds the participants and their chat state.
 
-[Chat queries](src/chat.ts) scope reads and writes to match participants. Message history uses an ID cursor, read positions only advance, and a client-generated message ID makes retries safe for the same send.
+[Chat queries](src/data-layer/conversations.ts) scope reads and writes to match participants. Message history uses an ID cursor, while unread counts use each peer's send sequence minus the reader's acknowledged sequence. A message marked deleted keeps its row and appears as a placeholder. A client-generated message ID makes retries safe for the same send.
 
 ## Real-time delivery
 
 After a write succeeds, the Worker dispatches a small change event to the affected [user inboxes](src/realtime.ts). Each inbox checks socket token expiry before sending. The client gets the updated records through the regular API, where the same access checks apply. If an event qualifies for Android push, the Worker skips sessions already reached over WebSocket and sends a generic notification to the remaining eligible registrations.
 
 [Development migrations](migrations/) include the deployed baseline and pending changes. [Deployment migrations](deployments/migrations/) record the changes that have shipped.
+
+The chat sequence migration (`0003`) expects a fresh database and requires the client and API to use sequence-based read receipts together.
