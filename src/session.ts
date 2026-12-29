@@ -40,6 +40,7 @@ type AuthServiceBinding = {
 
 export type Bindings = Omit<CloudflareBindings, "AUTH_SERVICE" | "ALLOW_CORS"> & {
   AUTH_SERVICE: AuthServiceBinding;
+  MEDIA_BUCKET: R2Bucket;
   AUTH_JWT_PUBLIC_KEY: string;
   TWEASE_JWT_PRIVATE_KEY: string;
   TWEASE_JWT_PUBLIC_KEY: string;
@@ -405,7 +406,7 @@ function setAuthCookies(
   });
 }
 
-function clearAuthCookies(c: Context<AppEnv>): void {
+export function clearAuthCookies(c: Context<AppEnv>): void {
   const options = { path: "/", prefix: getAuthCookiePrefix(c) };
   deleteCookie(c, ACCESS_TOKEN_COOKIE, options);
   deleteCookie(c, REFRESH_TOKEN_COOKIE, options);

@@ -16,6 +16,7 @@ export interface DiscoveryProfile {
   relationshipGoal: string | null;
   heightCm: number | null;
   interests: string[];
+  photoKeys: string[];
 }
 
 export interface ProfileSwipe {
@@ -29,14 +30,12 @@ export type SwipeResult =
 
 export class InvalidDiscoveryRequestError extends Error {}
 
-function parseInterests(value: unknown): string[] {
+function parseStringArray(value: unknown): string[] {
   try {
-    const interests = JSON.parse(String(value ?? "[]")) as unknown;
+    const items = JSON.parse(String(value ?? "[]")) as unknown;
 
-    return Array.isArray(interests)
-      ? interests.filter(
-          (interest): interest is string => typeof interest === "string",
-        )
+    return Array.isArray(items)
+      ? items.filter((item): item is string => typeof item === "string")
       : [];
   } catch {
     return [];
@@ -79,7 +78,16 @@ export async function fetchDiscoveryProfiles(
     SELECT users.id, users.name, users.bio, users.gender, users.birthdate,
       users.location, users.occupation, users.education,
       users.relationship_goal AS relationshipGoal, users.height_cm AS heightCm,
-      users.interests_json AS interests
+      users.interests_json AS interests,
+      (
+        SELECT json_group_array(image_key)
+        FROM (
+          SELECT image_key
+          FROM images
+          WHERE user_id = users.id AND type = 'default' AND status = 'ready'
+          ORDER BY sort_key
+        )
+      ) AS photoKeys
     FROM users CROSS JOIN preferences
     WHERE users.id != ?
       AND users.profile_completed = 1
@@ -136,7 +144,8 @@ export async function fetchDiscoveryProfiles(
             ? user.relationshipGoal
             : null,
         heightCm: typeof user.heightCm === "number" ? user.heightCm : null,
-        interests: parseInterests(user.interests),
+        interests: parseStringArray(user.interests),
+        photoKeys: parseStringArray(user.photoKeys),
       },
     ];
   });

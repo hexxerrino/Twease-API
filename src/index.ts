@@ -5,6 +5,7 @@ import { consumeMagicLinkCsrf, createMagicLinkCsrf } from "./magic-link-csrf";
 import { clearOtpCsrf, createOtpCsrf, getOtpCsrfId } from "./otp-csrf";
 import {
   authenticateRequest,
+  clearAuthCookies,
   createOAuthSession,
   MixedCredentialsError,
   ProviderEmailVerificationRequired,
@@ -13,7 +14,7 @@ import {
   type AppEnv,
   type ClientType,
 } from "./session";
-import { fetchUser, getUserFields, updateUser } from "./user";
+import { fetchUser, getUserFields, ProfileCompletionError, updateUser } from "./user";
 import {
   fetchDiscoveryProfiles,
   InvalidDiscoveryRequestError,
@@ -65,7 +66,10 @@ import {
   GOOGLE_NATIVE_CALLBACK,
   GOOGLE_WEB_CALLBACK,
 } from "./google-auth";
+import { deleteUserImageObjects, images, profileImages } from "./controllers/images";
+import { purgeProfileImageCache } from "./profile-image-cache";
 
+export { ProfileImageCache } from "./profile-image-cache";
 export { UserInbox } from "./realtime";
 
 const app = new Hono<AppEnv>();
@@ -145,6 +149,8 @@ app.use("*", async (c, next) => {
 
 app.use("/api/*", protectWriteOrigin);
 app.route("/api/users/me/email-change", emailChange);
+app.route("/api/users/me/images", images);
+app.route("/api/images", profileImages);
 
 app.get("/api/realtime/session-check", (c) => {
   if (c.get("accessExpiresAt") - getCurrentUnixTime() < 15) {
@@ -577,11 +583,46 @@ app.patch(
   async (c) => {
     const { data, fields: requestedFields } = c.req.valid("json");
     const fields = getUserFields(requestedFields);
-    const user = await updateUser(c, c.get("userId"), data, fields);
+    try {
+      const user = await updateUser(c, c.get("userId"), data, fields);
 
-    return user ? c.json({ user }) : c.json({ error: "User not found" }, 404);
+      return user ? c.json({ user }) : c.json({ error: "User not found" }, 404);
+    } catch (error) {
+      if (error instanceof ProfileCompletionError) {
+        return c.json({ error: error.code }, error.code === "profile_photo_required" ? 409 : 400);
+      }
+
+      throw error;
+    }
   },
 );
+
+app.delete("/api/users/me", async (c) => {
+  const sessionId = c.get("sessionId");
+  if (!sessionId) return c.json({ error: "Unauthorized" }, 401);
+
+  const userId = c.get("userId");
+  const { DB, MEDIA_BUCKET } = c.env;
+
+  const deletion = await DB.prepare(
+    `DELETE FROM users WHERE id = ?
+     AND EXISTS (
+       SELECT 1 FROM sessions WHERE id = ? AND user_id = users.id
+         AND revoked_at IS NULL AND expires_at > ?
+     )`,
+  ).bind(userId, sessionId, getCurrentUnixTime()).run();
+  if (deletion.meta.changes === 0) return c.json({ error: "Unauthorized" }, 401);
+
+  await Promise.all([
+    deleteUserImageObjects(MEDIA_BUCKET, userId).catch((error) => {
+      console.error("Could not list account images in R2", userId, error);
+    }),
+    purgeProfileImageCache(c.executionCtx, { userId }),
+  ]);
+
+  if (c.get("credentialTransport") === "cookie") clearAuthCookies(c);
+  return c.body(null, 204);
+});
 
 app.post("/api/auth/refresh", async (c) => {
   try {

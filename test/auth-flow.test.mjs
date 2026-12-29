@@ -13,13 +13,193 @@ const bundled = await build({
         path: 'runtime', namespace: 'worker-runtime',
       }));
       builder.onLoad({ filter: /.*/, namespace: 'worker-runtime' }, () => ({
-        contents: 'export class DurableObject {}',
+        contents: `
+          export class DurableObject {}
+          export class WorkerEntrypoint {
+            constructor(ctx, env) { Object.assign(this, { ctx, env }); }
+          }
+        `,
       }));
     },
   }],
 });
 const WEB_ORIGIN = 'https://twease.example';
-const app = (await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString('base64')}`)).default;
+const { default: app, ProfileImageCache } = await import(
+  `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString('base64')}`
+);
+
+test('profile photos authenticate before cache access and owner deletions purge them', async (t) => {
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  for (const migration of ['0001_schema.sql', '0004_images.sql']) {
+    sqlite.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'));
+  }
+  const imageKey = 'a0111111-1111-4111-8111-111111111111';
+  const secondKey = 'b0222222-2222-4222-8222-222222222222';
+  const pendingKey = 'c0333333-3333-4333-8333-333333333333';
+  const variantOnlyKey = 'd0444444-4444-4444-8444-444444444444';
+  const firstObjectKey = `images/owner/${imageKey}/default.webp`;
+  const secondObjectKey = `images/owner/${secondKey}/default.webp`;
+  const pendingObjectKey = `images/owner/${pendingKey}/default.webp`;
+  sqlite.prepare('INSERT INTO users (id, created_at, updated_at) VALUES (?, 0, 0), (?, 0, 0)').run('owner', 'other');
+  sqlite.exec("UPDATE users SET name = 'Owner', birthdate = '1995-04-12', profile_completed = 1 WHERE id = 'owner'");
+  sqlite.exec(`INSERT INTO sessions (id,user_id,refresh_token_hash,expires_at,created_at,updated_at)
+               VALUES ('owner-session','owner','refresh-hash',unixepoch()+3600,0,0)`);
+  const seed = sqlite.prepare(
+    'INSERT INTO images (id, image_key, user_id, r2_key, sort_key, status) VALUES (?, ?, ?, ?, ?, ?)',
+  );
+  seed.run('two', secondKey, 'owner', secondObjectKey, 'a1', 'ready');
+  seed.run('three', pendingKey, 'owner', pendingObjectKey, 'a0', 'pending');
+  seed.run('one', imageKey, 'owner', firstObjectKey, 'a0V', 'ready');
+  sqlite.prepare(
+    "INSERT INTO images (id, image_key, user_id, type, r2_key, status) VALUES (?, ?, 'owner', 'thumbnail', ?, 'ready')",
+  ).run('variant', variantOnlyKey, `images/owner/${variantOnlyKey}/thumbnail.webp`);
+  sqlite.exec("INSERT INTO users (id, created_at, updated_at) VALUES ('variant-owner', 0, 0)");
+  sqlite.prepare(
+    "INSERT INTO images (id, image_key, user_id, type, r2_key, status) VALUES (?, ?, 'variant-owner', 'thumbnail', ?, 'ready')",
+  ).run('other-variant', imageKey, `images/variant-owner/${imageKey}/thumbnail.webp`);
+
+  const objects = new Set([firstObjectKey, secondObjectKey, pendingObjectKey]);
+  const { pair, publicKey } = await createRsaKeys();
+  const owner = await makeProviderJwt(pair, { iss: 'twease-api', sub: 'owner', sid: 'owner-session' });
+  const other = await makeProviderJwt(pair, { iss: 'twease-api', sub: 'other' });
+  const clientOrigin = 'https://client.twease.example';
+  const bearer = { Authorization: `Bearer ${other}` };
+  const env = {
+    TWEASE_JWT_PUBLIC_KEY: publicKey,
+    ALLOW_CORS: true,
+    ALLOWED_ORIGINS: [clientOrigin],
+    DB: {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            const statement = sqlite.prepare(sql);
+            statement.setAllowBareNamedParameters(true);
+            // D1's numbered bind placeholders are positional.
+            const values = sql.includes('?1') ? Object.fromEntries(args.map((arg, index) => [`?${index + 1}`, arg])) : null;
+            const bound = values ? [values] : args;
+            return {
+              first: async () => statement.get(...bound) ?? null,
+              all: async () => ({ results: statement.all(...bound) }),
+              async run() {
+                if (sql.includes('RETURNING')) return { results: statement.all(...bound) };
+                return { meta: { changes: statement.run(...bound).changes } };
+              },
+            };
+          },
+        };
+      },
+    },
+    MEDIA_BUCKET: {
+      async get(key) {
+        return objects.has(key) ? { body: new Response('webp').body } : null;
+      },
+      async list({ prefix }) {
+        return { objects: [...objects].filter(key => key.startsWith(prefix)).map(key => ({ key })), truncated: false };
+      },
+      async delete(keys) {
+        keys.forEach(key => objects.delete(key));
+      },
+    },
+  };
+  const purges = [];
+  const imageCache = new ProfileImageCache({
+    cache: {
+      async purge(options) {
+        purges.push(options);
+        return { success: true };
+      },
+    },
+  }, env);
+  const forwarded = [];
+  const internalHeaders = [];
+  const ctx = {
+    exports: {
+      ProfileImageCache: {
+        async fetch(request) {
+          forwarded.push(request);
+          const response = await imageCache.fetch(request);
+          internalHeaders.push(response.headers);
+          return response;
+        },
+        purge: scope => imageCache.purge(scope),
+      },
+    },
+  };
+  const request = (path, init = {}) => app.request(`${WEB_ORIGIN}${path}`, init, env, ctx);
+  const discovery = await request('/api/users/discovery', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${other}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ limit: 1, excludeIds: [] }),
+  });
+  assert.equal(discovery.status, 200);
+  assert.deepEqual((await discovery.json()).profiles[0].photoKeys, [imageKey, secondKey]);
+
+  const sharedImagePath = `/api/images/owner/${imageKey}`;
+  assert.equal((await request(sharedImagePath)).status, 401);
+  assert.equal((await request(sharedImagePath, { headers: { Authorization: 'Bearer invalid' } })).status, 401);
+  assert.equal((await request(`/images/${imageKey}`, { headers: bearer })).status, 404);
+  assert.equal((await request(`/profile-images/owner/${imageKey}`, { headers: bearer })).status, 404);
+  assert.equal((await request(`/api/images/${imageKey}`, { headers: bearer })).status, 404);
+  assert.equal(forwarded.length, 0);
+
+  const photo = await request(`/api/images/owner/${imageKey.toUpperCase()}?tracking=1`, {
+    headers: {
+      Cookie: `__Host-twease_access_token=${other}`,
+      Origin: clientOrigin,
+      'X-Profile-Image-Object': secondObjectKey,
+    },
+  });
+  assert.equal(photo.status, 200);
+  assert.equal(photo.headers.get('Content-Type'), 'image/webp');
+  assert.match(photo.headers.get('Cache-Control'), /\bno-store\b/);
+  assert.equal(photo.headers.get('Cloudflare-CDN-Cache-Control'), null);
+  assert.equal(photo.headers.get('Cache-Tag'), null);
+  assert.equal(photo.headers.get('Access-Control-Allow-Origin'), clientOrigin);
+  assert.equal(photo.headers.get('Access-Control-Allow-Credentials'), 'true');
+  assert.equal(internalHeaders[0].get('Cache-Control'), 'public, max-age=300');
+  assert.equal(internalHeaders[0].get('Cache-Tag'), `profile-image-${imageKey},profile-image-owner-owner`);
+  assert.equal(await photo.text(), 'webp');
+  assert.equal(forwarded[0].url, `${WEB_ORIGIN}/profile-images/owner/${imageKey}`);
+  assert.equal(forwarded[0].headers.has('Authorization'), false);
+  assert.equal(forwarded[0].headers.has('Cookie'), false);
+  assert.equal(forwarded[0].headers.get('X-Profile-Image-Object'), firstObjectKey);
+  assert.equal((await request(sharedImagePath)).status, 401);
+  assert.equal(forwarded.length, 1);
+  const head = await request(sharedImagePath, { method: 'HEAD', headers: bearer });
+  assert.equal(head.status, 200);
+  assert.equal(head.body, null);
+  assert.equal(forwarded[1].url, forwarded[0].url);
+  assert.equal(forwarded[1].headers.has('Authorization'), false);
+  const otherOwner = await request(`/api/images/variant-owner/${imageKey}`, { headers: bearer });
+  assert.equal(otherOwner.status, 404);
+  const pending = await request(`/api/images/owner/${pendingKey}`, { headers: bearer });
+  assert.equal(pending.status, 404);
+  assert.equal(pending.headers.get('Cache-Control'), 'no-store');
+  assert.equal(forwarded.length, 2);
+
+  const imagePath = `/api/users/me/images/${imageKey}`;
+  assert.equal((await request(`${imagePath}/content`, { headers: bearer })).status, 404);
+  assert.equal((await request(`${imagePath}/content`, { headers: { Authorization: `Bearer ${owner}` } })).status, 200);
+  assert.equal((await request(imagePath, { method: 'DELETE' })).status, 401);
+  assert.equal((await request(imagePath, {
+    method: 'DELETE', headers: { Authorization: `Bearer ${other}` },
+  })).status, 404);
+  assert.deepEqual(purges, []);
+  assert.equal((await request(imagePath, {
+    method: 'DELETE', headers: { Authorization: `Bearer ${owner}` },
+  })).status, 204);
+  assert.deepEqual(purges, [{ tags: [`profile-image-${imageKey}`] }]);
+  assert.equal(objects.has(firstObjectKey), false);
+  assert.equal((await request(sharedImagePath, { headers: bearer })).status, 404);
+  assert.equal((await request('/api/users/me', {
+    method: 'DELETE', headers: { Authorization: `Bearer ${owner}` },
+  })).status, 204);
+  assert.deepEqual(purges.at(-1), { tags: ['profile-image-owner-owner'] });
+  assert.equal(objects.size, 0);
+  assert.equal((await request(`/api/images/owner/${secondKey}`, { headers: bearer })).status, 404);
+  assert.equal(forwarded.length, 2);
+});
 
 function base64url(input) {
   return Buffer.from(input).toString('base64url');
@@ -59,6 +239,7 @@ function createDb() {
   const googleCodeClaims = new Map();
   const swipes = new Map();
   const discoveryPreferences = new Map();
+  const images = [];
 
   function connectionUser(provider, subject) {
     const connection = connections.get(`${provider}:${subject}`);
@@ -78,7 +259,7 @@ function createDb() {
   }
 
   const database = {
-    users, connections, sessions, loginFlows, googleAttempts, googleCodeClaims, swipes, discoveryPreferences,
+    users, connections, sessions, loginFlows, googleAttempts, googleCodeClaims, swipes, discoveryPreferences, images,
     prepare(query) {
       return {
         bind(...args) {
@@ -228,6 +409,11 @@ function createDb() {
               if (query.includes('UPDATE users SET')) {
                 const user = users.get(args.at(-1));
                 if (!user) return null;
+                if (query.includes('profile_completed = 1') && !user.profile_completed) {
+                  const hasReadyPhoto = images.some((image) =>
+                    image.user_id === user.id && image.type === 'default' && image.status === 'ready');
+                  if (!query.includes('SELECT 1 FROM images') || !hasReadyPhoto) return null;
+                }
                 const assignments = query
                   .slice(query.indexOf('SET') + 3, query.indexOf('updated_at'))
                   .split(',')
@@ -534,17 +720,37 @@ test('Magic-link login without a provider refresh token creates a user, encrypte
     assert.equal(denied.status, 403);
   }
 
-  const updated = await app.request('https://twease.example/api/users/me', {
+  const updateProfile = (data, fields) => app.request('https://twease.example/api/users/me', {
     method: 'PATCH',
     headers: { Origin: WEB_ORIGIN, 'Content-Type': 'application/json', Cookie: cookieHeader(authCookies) },
-    body: JSON.stringify({
-      data: { name: 'Test Person', bio: 'Hello', profileCompleted: true },
-      fields: ['id', 'name', 'profileCompleted'],
-    }),
+    body: JSON.stringify({ data, fields }),
   }, env);
+  const details = {
+    name: 'Test Person', bio: 'Hello', gender: 'not-specified', birthdate: '1997-02-01', profileCompleted: true,
+  };
+  const missingDetails = await updateProfile({ name: 'Test Person', profileCompleted: true });
+  assert.equal(missingDetails.status, 400);
+  assert.deepEqual(await missingDetails.json(), { error: 'profile_details_required' });
+
+  const skipped = await updateProfile({ profileSkipped: true });
+  assert.equal(skipped.status, 400);
+
+  DB.images.push(
+    { user_id: body.user.id, type: 'default', status: 'pending' },
+    { user_id: body.user.id, type: 'preview', status: 'ready' },
+    { user_id: 'another-user', type: 'default', status: 'ready' },
+  );
+  const missingPhoto = await updateProfile(details);
+  assert.equal(missingPhoto.status, 409);
+  assert.deepEqual(await missingPhoto.json(), { error: 'profile_photo_required' });
+  assert.equal(DB.users.get(body.user.id).profile_completed, 0);
+
+  DB.users.get(body.user.id).profile_skipped = 1;
+  DB.images[0].status = 'ready';
+  const updated = await updateProfile(details, ['id', 'name', 'profileCompleted', 'profileSkipped']);
   assert.equal(updated.status, 200);
   assert.deepEqual(await updated.json(), {
-    user: { id: body.user.id, name: 'Test Person', profileCompleted: true },
+    user: { id: body.user.id, name: 'Test Person', profileCompleted: true, profileSkipped: false },
   });
 
   const complete = await app.request('https://twease.example/api/users/me', {
@@ -557,14 +763,12 @@ test('Magic-link login without a provider refresh token creates a user, encrypte
     'profileCompleted', 'profileImageUrl', 'profileSkipped', 'relationshipGoal',
   ]);
 
-  const completeUpdate = await app.request('https://twease.example/api/users/me', {
-    method: 'PATCH',
-    headers: { Origin: WEB_ORIGIN, 'Content-Type': 'application/json', Cookie: cookieHeader(authCookies) },
-    body: JSON.stringify({ data: { profileSkipped: true } }),
-  }, env);
+  DB.images.length = 0;
+  const completeUpdate = await updateProfile({ profileCompleted: true });
+  assert.equal(completeUpdate.status, 200);
   const updatedUser = (await completeUpdate.json()).user;
   assert.deepEqual(Object.keys(updatedUser).sort(), Object.keys(completeUser).sort());
-  assert.equal(updatedUser.profileSkipped, true);
+  assert.equal(updatedUser.profileSkipped, false);
 
   const datingProfileUpdate = await app.request('https://twease.example/api/users/me', {
     method: 'PATCH',
@@ -644,7 +848,7 @@ test('Magic-link login without a provider refresh token creates a user, encrypte
   assert.deepEqual(discoveryProfile, {
       id: 'discovery-user-1', name: 'Maya', bio: 'Weekend hiker', gender: 'female',
       location: 'Sofia', occupation: 'Designer', education: 'Sofia University',
-      relationshipGoal: 'long-term', heightCm: 170, interests: ['Hiking', 'Coffee'],
+      relationshipGoal: 'long-term', heightCm: 170, interests: ['Hiking', 'Coffee'], photoKeys: [],
   });
 
   const excludedDiscovery = await app.request('https://twease.example/api/users/discovery', {

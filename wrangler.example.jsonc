@@ -6,7 +6,12 @@
   "dev": { "port": 8789 },
   "assets": {
     "binding": "ASSETS",
-    "directory": "./public"
+    "directory": "./public",
+    "run_worker_first": ["/api/images/*"]
+  },
+  "cache": { "enabled": false },
+  "exports": {
+    "ProfileImageCache": { "type": "worker", "cache": { "enabled": true } }
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["UserInbox"] }],
   "env": {
@@ -27,7 +32,11 @@
         "DAILY_SWIPE_LIMIT": 10,
         "ALLOWED_ORIGINS": ["http://localhost:8081", "http://127.0.0.1:8081"]
       },
-      "services": [{ "binding": "AUTH_SERVICE", "service": "your-auth-worker" }]
+      "services": [
+        { "binding": "AUTH_SERVICE", "service": "your-auth-worker" },
+        { "binding": "MEDIA_SERVICE", "service": "your-media-worker" }
+      ],
+      "r2_buckets": [{ "binding": "MEDIA_BUCKET", "bucket_name": "your-media-bucket" }]
     },
     "production": {
       "routes": [{ "pattern": "example.com", "custom_domain": true }],
@@ -46,7 +55,11 @@
         "ALLOW_CORS": false,
         "DAILY_SWIPE_LIMIT": 100
       },
-      "services": [{ "binding": "AUTH_SERVICE", "service": "your-auth-worker" }]
+      "services": [
+        { "binding": "AUTH_SERVICE", "service": "your-auth-worker" },
+        { "binding": "MEDIA_SERVICE", "service": "your-media-worker" }
+      ],
+      "r2_buckets": [{ "binding": "MEDIA_BUCKET", "bucket_name": "your-media-bucket" }]
     }
   }
 }
