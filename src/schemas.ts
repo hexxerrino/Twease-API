@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_IMAGES } from "./data-layer/gallery";
 import {
   PREFERRED_GENDERS,
   PREFERRED_RELATIONSHIP_GOALS,
@@ -174,7 +175,7 @@ const UserUpdateData = z.strictObject({
   interests: Interests.optional(),
   profileImageUrl: z.url().max(2048).nullable().optional(),
   profileCompleted: z.boolean().optional(),
-  profileSkipped: z.boolean().optional(),
+  profileSkipped: z.literal(false).optional(),
 }).refine(
   (data) => WRITABLE_USER_FIELD_NAMES.some((field) => data[field] !== undefined),
   { message: "At least one user field is required" },
@@ -187,4 +188,27 @@ export const UpdateCurrentUserBody = z.strictObject({
     .max(USER_FIELD_NAMES.length)
     .transform((values) => [...new Set(values)])
     .optional(),
+});
+
+export const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+
+export const ImageUploadHeaders = z.object({
+  // Header names must be lowercase here
+  "content-type": z.enum(["image/jpeg", "image/png", "image/webp"]),
+  "content-length": z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(MAX_IMAGE_BYTES)
+    .optional(),
+});
+
+export const ImageParams = z.object({ imageKey: z.string().uuid() });
+
+export const ProfileImageParams = ImageParams.extend({
+  userId: z.string().regex(/^[A-Za-z0-9_-]+$/),
+});
+
+export const MoveImageBody = z.object({
+  position: z.number().int().min(0).max(MAX_IMAGES - 1),
 });

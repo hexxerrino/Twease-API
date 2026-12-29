@@ -1,4 +1,5 @@
 import type { Context } from "hono";
+import { userHasReadyPhoto } from "./data-layer/gallery";
 import { getCurrentUnixTime } from "./helpers";
 import type { AppEnv } from "./session";
 
@@ -71,6 +72,12 @@ const WRITABLE_USER_FIELDS = {
 } as const;
 
 export type UserField = keyof typeof USER_FIELDS;
+export class ProfileCompletionError extends Error {
+  constructor(public readonly code: "profile_details_required" | "profile_photo_required") {
+    super(code);
+  }
+}
+
 type WritableUserField = keyof typeof WRITABLE_USER_FIELDS;
 type UserResult = Record<string, unknown>;
 const ALL_USER_FIELDS = [...USER_FIELD_NAMES];
@@ -193,7 +200,8 @@ export async function updateUser(
   data: Record<string, unknown>,
   fields: UserField[],
 ): Promise<UserResult | null> {
-  const entries = Object.entries(data);
+  const completing = data.profileCompleted === true;
+  const entries = Object.entries(completing ? { ...data, profileSkipped: false } : data);
   if (!entries.length || !entries.every(([field]) => isWritableUserField(field))) {
     throw new Error("At least one valid writable user field is required");
   }
@@ -208,10 +216,20 @@ export async function updateUser(
   const setClause = updates.map(({ column }) => `${column} = ?`).join(", ");
   const values = updates.map(({ value }) => value);
   const now = getCurrentUnixTime(); // Current Unix time in seconds
+  const hasDetails = typeof data.name === "string" && data.name.trim().length >= 2 &&
+    data.gender != null && data.birthdate != null;
+  const completionGuard = !completing ? "" : hasDetails
+    ? `AND (profile_completed = 1 OR ${userHasReadyPhoto})`
+    : "AND profile_completed = 1";
   const user = await c.env.DB.prepare(
-    `UPDATE users SET ${setClause}, updated_at = ? WHERE id = ?
+    `UPDATE users SET ${setClause}, updated_at = ? WHERE id = ? ${completionGuard}
     RETURNING ${getSelectClause(fields)}`,
   ).bind(...values, now, userId).first<UserResult>();
+
+  if (!user && completing) {
+    const exists = await c.env.DB.prepare("SELECT 1 FROM users WHERE id = ?").bind(userId).first();
+    if (exists) throw new ProfileCompletionError(hasDetails ? "profile_photo_required" : "profile_details_required");
+  }
 
   return user ? normalizeUser(user, fields) : null;
 }
