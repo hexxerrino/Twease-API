@@ -21,20 +21,21 @@ const RelationshipGoal = z.enum([
 const nullableTrimmedString = (max: number) =>
   z.string().trim().max(max).nullable();
 
-const Birthdate = z.string()
+const Birthdate = z
+  .string()
   .trim()
   .regex(ISO_DATE_PATTERN, "Must use the YYYY-MM-DD format")
   .refine((value) => {
     const date = new Date(`${value}T00:00:00Z`);
 
     return (
-      !Number.isNaN(date.getTime()) &&
-      date.toISOString().slice(0, 10) === value
+      !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
     );
   }, "Must be a valid date")
   .nullable();
 
-const Interests = z.array(z.string().trim().min(1).max(30))
+const Interests = z
+  .array(z.string().trim().min(1).max(30))
   .max(10)
   .transform((values) => [...new Set(values)]);
 
@@ -44,7 +45,9 @@ export const ClientTypeHeaders = z.object({
 
 export const MagicLinkBody = z.strictObject({
   email: SignInEmail,
-  code_challenge: z.string().regex(PKCE_VALUE_PATTERN, "Invalid PKCE challenge"),
+  code_challenge: z
+    .string()
+    .regex(PKCE_VALUE_PATTERN, "Invalid PKCE challenge"),
 });
 
 export const MagicLinkConfirmParams = z.object({
@@ -62,7 +65,9 @@ export const MagicLinkInitiationResponse = z.object({
 
 export const OtpBody = z.strictObject({
   email: SignInEmail,
-  code_challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/, "Invalid S256 PKCE challenge"),
+  code_challenge: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/, "Invalid S256 PKCE challenge"),
 });
 
 export const OtpInitiationResponse = z.object({ attempt_id: z.uuid() });
@@ -96,7 +101,10 @@ export const GoogleNativeHeaders = z.object({
 });
 
 export const GoogleWebCallbackQuery = z.object({
-  state: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
+  state: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
   code: GoogleCode.optional(),
   error: z.string().min(1).max(128).optional(),
 });
@@ -109,32 +117,39 @@ export const OAuthTokensResponse = z.object({
 
 export const DiscoveryBody = z.strictObject({
   limit: z.number().int().min(1).max(50),
-  excludeIds: z.array(z.string().min(1).max(128))
+  excludeIds: z
+    .array(z.string().min(1).max(128))
     .max(1000)
     .transform((values) => [...new Set(values)]),
 });
 
-export const ReplaceDiscoveryPreferencesBody = z.strictObject({
-  minAge: z.number().int().min(18).max(100),
-  maxAge: z.number().int().min(18).max(100),
-  preferredGenders: z.array(z.enum(PREFERRED_GENDERS))
-    .max(PREFERRED_GENDERS.length)
-    .transform((values) => [...new Set(values)]),
-  preferredRelationshipGoals: z.array(z.enum(PREFERRED_RELATIONSHIP_GOALS))
-    .max(PREFERRED_RELATIONSHIP_GOALS.length)
-    .transform((values) => [...new Set(values)]),
-}).refine(
-  ({ minAge, maxAge }) => minAge <= maxAge,
-  { path: ["maxAge"], message: "maxAge must be greater than or equal to minAge" },
-);
+export const ReplaceDiscoveryPreferencesBody = z
+  .strictObject({
+    minAge: z.number().int().min(18).max(100),
+    maxAge: z.number().int().min(18).max(100),
+    preferredGenders: z
+      .array(z.enum(PREFERRED_GENDERS))
+      .max(PREFERRED_GENDERS.length)
+      .transform((values) => [...new Set(values)]),
+    preferredRelationshipGoals: z
+      .array(z.enum(PREFERRED_RELATIONSHIP_GOALS))
+      .max(PREFERRED_RELATIONSHIP_GOALS.length)
+      .transform((values) => [...new Set(values)]),
+  })
+  .refine(({ minAge, maxAge }) => minAge <= maxAge, {
+    path: ["maxAge"],
+    message: "maxAge must be greater than or equal to minAge",
+  });
 
 export const SwipesBody = z.strictObject({
-  swipes: z.array(
-    z.strictObject({
-      profileId: z.string().min(1).max(128),
-      direction: z.enum(["left", "right"]),
-    }),
-  ).length(1),
+  swipes: z
+    .array(
+      z.strictObject({
+        profileId: z.string().min(1).max(128),
+        direction: z.enum(["left", "right"]),
+      }),
+    )
+    .length(1),
 });
 
 export const MatchParams = z.object({
@@ -146,7 +161,11 @@ export const LikesSeenBody = z.strictObject({
 });
 
 export const MessagesQuery = z.object({
-  before: z.string().regex(/^[1-9]\d*$/).pipe(z.coerce.number<string>().int().positive()).optional(),
+  before: z
+    .string()
+    .regex(/^[1-9]\d*$/)
+    .pipe(z.coerce.number<string>().int().positive())
+    .optional(),
 });
 
 export const SendMessageBody = z.strictObject({
@@ -162,28 +181,32 @@ export const PushRegistrationBody = z.strictObject({
   token: z.string().min(1).max(4096).regex(/^\S+$/),
 });
 
-const UserUpdateData = z.strictObject({
-  name: nullableTrimmedString(100).optional(),
-  bio: nullableTrimmedString(500).optional(),
-  gender: Gender.nullable().optional(),
-  birthdate: Birthdate.optional(),
-  location: nullableTrimmedString(100).optional(),
-  occupation: nullableTrimmedString(100).optional(),
-  education: nullableTrimmedString(150).optional(),
-  relationshipGoal: RelationshipGoal.nullable().optional(),
-  heightCm: z.number().int().min(120).max(230).nullable().optional(),
-  interests: Interests.optional(),
-  profileImageUrl: z.url().max(2048).nullable().optional(),
-  profileCompleted: z.boolean().optional(),
-  profileSkipped: z.literal(false).optional(),
-}).refine(
-  (data) => WRITABLE_USER_FIELD_NAMES.some((field) => data[field] !== undefined),
-  { message: "At least one user field is required" },
-);
+const UserUpdateData = z
+  .strictObject({
+    name: nullableTrimmedString(100).optional(),
+    bio: nullableTrimmedString(500).optional(),
+    gender: Gender.nullable().optional(),
+    birthdate: Birthdate.optional(),
+    location: nullableTrimmedString(100).optional(),
+    occupation: nullableTrimmedString(100).optional(),
+    education: nullableTrimmedString(150).optional(),
+    relationshipGoal: RelationshipGoal.nullable().optional(),
+    heightCm: z.number().int().min(120).max(230).nullable().optional(),
+    interests: Interests.optional(),
+    profileImageUrl: z.url().max(2048).nullable().optional(),
+    profileCompleted: z.boolean().optional(),
+    profileSkipped: z.literal(false).optional(),
+  })
+  .refine(
+    (data) =>
+      WRITABLE_USER_FIELD_NAMES.some((field) => data[field] !== undefined),
+    { message: "At least one user field is required" },
+  );
 
 export const UpdateCurrentUserBody = z.strictObject({
   data: UserUpdateData,
-  fields: z.array(UserField)
+  fields: z
+    .array(UserField)
     .min(1)
     .max(USER_FIELD_NAMES.length)
     .transform((values) => [...new Set(values)])

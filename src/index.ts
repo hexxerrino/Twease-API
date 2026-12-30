@@ -52,7 +52,12 @@ import {
 } from "./schemas";
 import { validate } from "./validation";
 import { getCurrentUnixTime } from "./helpers";
-import { fetchLikes, fetchMatches, markLikesSeen, markMatchSeen } from "./inbox";
+import {
+  fetchLikes,
+  fetchMatches,
+  markLikesSeen,
+  markMatchSeen,
+} from "./inbox";
 import { notifyUser } from "./realtime";
 import { createConversationManager } from "./data-layer/conversations";
 import { isAllowedOrigin, protectWriteOrigin } from "./request-origin";
@@ -165,7 +170,10 @@ app.get("/api/ws", (c) => {
     return c.json({ error: "WebSocket upgrade required" }, 426);
   }
 
-  if (c.get("credentialTransport") === "cookie" && !isAllowedOrigin(c, c.req.header("Origin"))) {
+  if (
+    c.get("credentialTransport") === "cookie" &&
+    !isAllowedOrigin(c, c.req.header("Origin"))
+  ) {
     return c.json({ error: "Origin not allowed" }, 403);
   }
 
@@ -181,17 +189,31 @@ app.get("/api/ws", (c) => {
   });
 });
 
-app.put("/api/push-token", validate("json", PushRegistrationBody), async (c) => {
-  if (c.get("credentialTransport") !== "header") {
-    return c.json({ error: "Push registration requires bearer credentials" }, 403);
-  }
-  const sessionId = c.get("sessionId");
-  if (!sessionId) return c.json({ error: "Unauthorized" }, 401);
+app.put(
+  "/api/push-token",
+  validate("json", PushRegistrationBody),
+  async (c) => {
+    if (c.get("credentialTransport") !== "header") {
+      return c.json(
+        { error: "Push registration requires bearer credentials" },
+        403,
+      );
+    }
+    const sessionId = c.get("sessionId");
+    if (!sessionId) return c.json({ error: "Unauthorized" }, 401);
 
-  const registered = await registerPushToken(c.env.DB, c.get("userId"), sessionId, c.req.valid("json").token);
+    const registered = await registerPushToken(
+      c.env.DB,
+      c.get("userId"),
+      sessionId,
+      c.req.valid("json").token,
+    );
 
-  return registered ? c.body(null, 204) : c.json({ error: "Unauthorized" }, 401);
-});
+    return registered
+      ? c.body(null, 204)
+      : c.json({ error: "Unauthorized" }, 401);
+  },
+);
 
 app.get("/api/matches", async (c) => {
   const matches = await fetchMatches(c.env.DB, c.get("userId"));
@@ -200,9 +222,15 @@ app.get("/api/matches", async (c) => {
 });
 
 app.post("/api/matches/:id/seen", validate("param", MatchParams), async (c) => {
-  const updated = await markMatchSeen(c.env.DB, c.get("userId"), c.req.valid("param").id);
+  const updated = await markMatchSeen(
+    c.env.DB,
+    c.get("userId"),
+    c.req.valid("param").id,
+  );
 
-  return updated ? c.body(null, 204) : c.json({ error: "Match not found" }, 404);
+  return updated
+    ? c.body(null, 204)
+    : c.json({ error: "Match not found" }, 404);
 });
 
 app.get("/api/likes", async (c) => {
@@ -217,7 +245,12 @@ app.post("/api/likes/seen", validate("json", LikesSeenBody), async (c) => {
   return c.body(null, 204);
 });
 
-function notifyConversationChanged(c: Context<AppEnv>, conversationId: string, peerId: string, push = false) {
+function notifyConversationChanged(
+  c: Context<AppEnv>,
+  conversationId: string,
+  peerId: string,
+  push = false,
+) {
   const event = { type: "messages_changed", conversationId } as const;
   notifyUser(c.env, c.executionCtx, peerId, event, { push });
   notifyUser(c.env, c.executionCtx, c.get("userId"), event);
@@ -242,7 +275,9 @@ app.get(
     if (!conversation) return c.json({ error: "Conversation not found" }, 404);
 
     const page = await conversation.getMessages(before);
-    return page ? c.json(page) : c.json({ error: "Conversation not found" }, 404);
+    return page
+      ? c.json(page)
+      : c.json({ error: "Conversation not found" }, 404);
   },
 );
 
@@ -263,7 +298,8 @@ app.post(
       return c.json({ error: "Message ID already used" }, 409);
     }
 
-    if (result.created) notifyConversationChanged(c, id, conversation.peerId, true);
+    if (result.created)
+      notifyConversationChanged(c, id, conversation.peerId, true);
 
     return c.json({ message: result.message }, result.created ? 201 : 200);
   },
@@ -279,7 +315,9 @@ app.post(
     const conversation = await manager.get(id);
     if (!conversation) return c.json({ error: "Message not found" }, 404);
 
-    const result = await conversation.markRead(c.req.valid("json").throughSequence);
+    const result = await conversation.markRead(
+      c.req.valid("json").throughSequence,
+    );
     if (!result) return c.json({ error: "Message not found" }, 404);
     if (result.changed) notifyConversationChanged(c, id, conversation.peerId);
 
@@ -288,18 +326,28 @@ app.post(
 );
 
 async function completeProviderSignIn(
-  c: Context<AppEnv>, response: Response, clientType: ClientType, signOutOthers?: boolean,
+  c: Context<AppEnv>,
+  response: Response,
+  clientType: ClientType,
+  signOutOthers?: boolean,
 ) {
-  const parsedTokens = OAuthTokensResponse.safeParse(await response.json().catch(() => null));
+  const parsedTokens = OAuthTokensResponse.safeParse(
+    await response.json().catch(() => null),
+  );
   if (!parsedTokens.success) {
     return c.json({ error: "Auth service returned incomplete tokens" }, 502);
   }
 
   try {
-    const session = await createOAuthSession(c, parsedTokens.data, clientType, { signOutOthers });
+    const session = await createOAuthSession(c, parsedTokens.data, clientType, {
+      signOutOthers,
+    });
 
     return clientType === "native"
-      ? c.json({ access_token: session.accessToken, refresh_token: session.refreshToken })
+      ? c.json({
+          access_token: session.accessToken,
+          refresh_token: session.refreshToken,
+        })
       : c.json({ ok: true });
   } catch (error) {
     console.error("Could not create session", error);
@@ -325,7 +373,9 @@ app.post(
       return c.json({ error: "Could not send sign-in link" }, 502);
     }
     if (clientType === "web") {
-      const initiation = MagicLinkInitiationResponse.safeParse(await response.json().catch(() => null));
+      const initiation = MagicLinkInitiationResponse.safeParse(
+        await response.json().catch(() => null),
+      );
       if (!initiation.success) {
         return c.json({ error: "Could not start browser sign-in" }, 502);
       }
@@ -345,7 +395,8 @@ app.post(
   async (c) => {
     const clientType = c.req.valid("header")["x-client-type"];
     const { hash } = c.req.valid("param");
-    const { code_verifier: verifier, sign_out_others: signOutOthers } = c.req.valid("json");
+    const { code_verifier: verifier, sign_out_others: signOutOthers } =
+      c.req.valid("json");
     if (clientType === "web" && !(await consumeMagicLinkCsrf(c, hash))) {
       return c.json(
         { error: "This sign-in flow was not started in this browser" },
@@ -371,11 +422,18 @@ app.post(
   async (c) => {
     const endpoints = getGoogleWebEndpoints(c);
     if (!endpoints || c.req.valid("header").origin !== endpoints.appOrigin) {
-      return c.json({ error: "Google sign-in is unavailable on this origin" }, 403);
+      return c.json(
+        { error: "Google sign-in is unavailable on this origin" },
+        403,
+      );
     }
 
     try {
-      const url = await beginGoogleWebAttempt(c, endpoints.redirectUri, c.req.query("sign_out_others") === "true");
+      const url = await beginGoogleWebAttempt(
+        c,
+        endpoints.redirectUri,
+        c.req.query("sign_out_others") === "true",
+      );
 
       return c.json({ url });
     } catch {
@@ -394,7 +452,11 @@ app.get(
   validate("query", GoogleWebCallbackQuery),
   async (c) => {
     const endpoints = getGoogleWebEndpoints(c);
-    if (!endpoints) return c.json({ error: "Google sign-in is unavailable on this origin" }, 403);
+    if (!endpoints)
+      return c.json(
+        { error: "Google sign-in is unavailable on this origin" },
+        403,
+      );
 
     const destination = new URL("/gauth-callback", endpoints.appOrigin);
     const fail = (status: "failed" | "email-code") => {
@@ -406,11 +468,17 @@ app.get(
     if (!code && (!state || !error)) return fail("failed");
 
     try {
-      if (code && !await claimGoogleCode(c.env.DB, code)) return fail("failed");
+      if (code && !(await claimGoogleCode(c.env.DB, code)))
+        return fail("failed");
       const attempt = state ? await consumeGoogleWebAttempt(c, state) : null;
       if (!attempt || error || !code) return fail("failed");
 
-      const tokens = await exchangeGoogleCode(c.env, endpoints.redirectUri, code, attempt.verifier);
+      const tokens = await exchangeGoogleCode(
+        c.env,
+        endpoints.redirectUri,
+        code,
+        attempt.verifier,
+      );
       if (!tokens) return fail("failed");
 
       await createOAuthSession(c, tokens, "web", {
@@ -420,7 +488,11 @@ app.get(
 
       return c.redirect(destination.href, 303);
     } catch (cause) {
-      return fail(cause instanceof ProviderEmailVerificationRequired ? "email-code" : "failed");
+      return fail(
+        cause instanceof ProviderEmailVerificationRequired
+          ? "email-code"
+          : "failed",
+      );
     }
   },
 );
@@ -430,21 +502,47 @@ app.post(
   validate("header", GoogleNativeHeaders),
   validate("json", GoogleConfirmBody),
   async (c) => {
-    const { code, code_verifier, nonce, sign_out_others: signOutOthers } = c.req.valid("json");
+    const {
+      code,
+      code_verifier,
+      nonce,
+      sign_out_others: signOutOthers,
+    } = c.req.valid("json");
 
     try {
-      if (!await claimGoogleCode(c.env.DB, code)) {
-        return c.json({ error: "Google sign-in code is invalid or expired" }, 401);
+      if (!(await claimGoogleCode(c.env.DB, code))) {
+        return c.json(
+          { error: "Google sign-in code is invalid or expired" },
+          401,
+        );
       }
 
-      const tokens = await exchangeGoogleCode(c.env, GOOGLE_NATIVE_CALLBACK, code, code_verifier);
-      if (!tokens) return c.json({ error: "Google sign-in code is invalid or expired" }, 401);
-      const session = await createOAuthSession(c, tokens, "native", { googleNonce: nonce, signOutOthers });
+      const tokens = await exchangeGoogleCode(
+        c.env,
+        GOOGLE_NATIVE_CALLBACK,
+        code,
+        code_verifier,
+      );
+      if (!tokens)
+        return c.json(
+          { error: "Google sign-in code is invalid or expired" },
+          401,
+        );
+      const session = await createOAuthSession(c, tokens, "native", {
+        googleNonce: nonce,
+        signOutOthers,
+      });
 
-      return c.json({ access_token: session.accessToken, refresh_token: session.refreshToken });
+      return c.json({
+        access_token: session.accessToken,
+        refresh_token: session.refreshToken,
+      });
     } catch (error) {
       if (error instanceof ProviderEmailVerificationRequired) {
-        return c.json({ error: "Sign in with an email code for this address" }, 409);
+        return c.json(
+          { error: "Sign in with an email code for this address" },
+          409,
+        );
       }
 
       return c.json({ error: "Could not complete Google sign-in" }, 502);
@@ -474,14 +572,26 @@ app.post(
   async (c) => {
     const clientType = c.req.valid("header")["x-client-type"];
     const { email, code_challenge: challenge } = c.req.valid("json");
-    const response = await c.env.AUTH_SERVICE.initOtp(email, "twease", challenge, clientType);
-    if (response.status === 429) return c.json({ error: "Too many sign-in codes requested" }, 429);
-    if (response.status === 400) return c.json({ error: "Invalid email address" }, 400);
-    if (!response.ok) return c.json({ error: "Could not send sign-in code" }, 502);
+    const response = await c.env.AUTH_SERVICE.initOtp(
+      email,
+      "twease",
+      challenge,
+      clientType,
+    );
+    if (response.status === 429)
+      return c.json({ error: "Too many sign-in codes requested" }, 429);
+    if (response.status === 400)
+      return c.json({ error: "Invalid email address" }, 400);
+    if (!response.ok)
+      return c.json({ error: "Could not send sign-in code" }, 502);
 
-    const initiation = OtpInitiationResponse.safeParse(await response.json().catch(() => null));
-    if (!initiation.success) return c.json({ error: "Could not start sign-in" }, 502);
-    if (clientType === "web") await createOtpCsrf(c, initiation.data.attempt_id);
+    const initiation = OtpInitiationResponse.safeParse(
+      await response.json().catch(() => null),
+    );
+    if (!initiation.success)
+      return c.json({ error: "Could not start sign-in" }, 502);
+    if (clientType === "web")
+      await createOtpCsrf(c, initiation.data.attempt_id);
 
     return c.json({ attempt_id: initiation.data.attempt_id });
   },
@@ -493,15 +603,34 @@ app.post(
   validate("json", OtpConfirmBody),
   async (c) => {
     const clientType = c.req.valid("header")["x-client-type"];
-    const { email, code, attempt_id: attemptId, code_verifier: verifier, sign_out_others: signOutOthers } = c.req.valid("json");
-    const csrfId = clientType === "web" ? await getOtpCsrfId(c, attemptId) : null;
+    const {
+      email,
+      code,
+      attempt_id: attemptId,
+      code_verifier: verifier,
+      sign_out_others: signOutOthers,
+    } = c.req.valid("json");
+    const csrfId =
+      clientType === "web" ? await getOtpCsrfId(c, attemptId) : null;
     if (clientType === "web" && !csrfId) {
-      return c.json({ error: "This sign-in flow was not started in this browser" }, 401);
+      return c.json(
+        { error: "This sign-in flow was not started in this browser" },
+        401,
+      );
     }
 
-    const response = await c.env.AUTH_SERVICE.confirmOtp(email, "twease", code, attemptId, verifier, clientType);
-    if (response.status === 401) return c.json({ error: "Sign-in code is invalid or expired" }, 401);
-    if (response.status === 400) return c.json({ error: "Invalid email or sign-in code" }, 400);
+    const response = await c.env.AUTH_SERVICE.confirmOtp(
+      email,
+      "twease",
+      code,
+      attemptId,
+      verifier,
+      clientType,
+    );
+    if (response.status === 401)
+      return c.json({ error: "Sign-in code is invalid or expired" }, 401);
+    if (response.status === 400)
+      return c.json({ error: "Invalid email or sign-in code" }, 400);
     if (!response.ok) {
       return c.json({ error: "Could not confirm sign-in code" }, 502);
     }
@@ -560,10 +689,17 @@ app.post(
     try {
       const { result, newLike } = await recordProfileSwipe(c, userId, swipe);
       if (newLike && "matched" in result && c.env.USER_INBOX) {
-        notifyUser(c.env, c.executionCtx, swipe.profileId, {
-          type: result.matched ? "match" : "likes_changed",
-        }, { push: true });
-        if (result.matched) notifyUser(c.env, c.executionCtx, userId, { type: "match" });
+        notifyUser(
+          c.env,
+          c.executionCtx,
+          swipe.profileId,
+          {
+            type: result.matched ? "match" : "likes_changed",
+          },
+          { push: true },
+        );
+        if (result.matched)
+          notifyUser(c.env, c.executionCtx, userId, { type: "match" });
       }
 
       return c.json(result);
